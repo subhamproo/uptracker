@@ -64,7 +64,15 @@ const BOT_UA_PATTERNS = [
 
 export default {
   async fetch(request, env, ctx) {
-    // ── 0. Bot / crawler early exit ───────────────────
+    // ── 0. Bypass for health monitor ─────────────────
+    // Uptracker's Netlify function sends this header
+    // so it gets the real origin response, not our redirect.
+    // Must run BEFORE the bot filter so monitor UAs are never intercepted.
+    if (request.headers.get(BYPASS_HEADER)) {
+      return fetch(request);
+    }
+
+    // ── 1. Bot / crawler early exit ───────────────────
     // Most of the 177k+ invocations are bots that never see the real site.
     // Return an empty 200 immediately — zero Gist fetches, zero CPU waste.
     const ua = (request.headers.get('User-Agent') || '').toLowerCase();
@@ -73,13 +81,6 @@ export default {
         status: 200,
         headers: { 'X-Robots-Tag': 'noindex, nofollow' },
       });
-    }
-
-    // ── 1. Bypass for health monitor ─────────────────
-    // Uptracker's Netlify function sends this header
-    // so it gets the real origin response, not our redirect
-    if (request.headers.get(BYPASS_HEADER)) {
-      return fetch(request);
     }
 
     // ── 2. Only intercept GET/HEAD ────────────────────
