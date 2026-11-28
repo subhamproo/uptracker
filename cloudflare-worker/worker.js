@@ -39,12 +39,42 @@
 'use strict';
 
 const GIST_FILE        = 'uptracker_data.json';
-const CACHE_TTL        = 30;   // seconds — how long to cache Gist status
+const CACHE_TTL        = 300;   // seconds — 5-minute fresh cache (reduces GitHub calls ~99%)
+const STALE_TTL        = 3600;  // seconds — 1-hour stale fallback when GitHub is unavailable
 const BYPASS_HEADER    = 'X-Uptracker-Check';
 const DEFAULT_MAINTENANCE = 'https://uptimetracker.netlify.app/maintenance';
 
+// Known bot/crawler User-Agent substrings (matched case-insensitively).
+// These agents drive the bulk of unwanted invocations but are not real visitors.
+// They are returned an empty 200 immediately — no Gist fetch, no Worker CPU wasted.
+const BOT_UA_PATTERNS = [
+  // Search engine crawlers
+  'googlebot', 'bingbot', 'slurp', 'duckduckbot', 'baiduspider',
+  'yandexbot', 'sogou', 'exabot', 'facebot', 'ia_archiver',
+  'msnbot', 'applebot', 'gptbot', 'petalbot',
+  // Social media link-preview crawlers
+  'facebookexternalhit', 'twitterbot', 'linkedinbot', 'whatsapp', 'telegrambot',
+  // SEO audit tools
+  'semrushbot', 'ahrefsbot', 'mj12bot', 'dotbot', 'rogerbot',
+  // Generic crawler/spider markers
+  'crawler', 'spider',
+  // Headless / automated browsers
+  'headlesschrome', 'phantomjs',
+];
+
 export default {
   async fetch(request, env, ctx) {
+    // ── 0. Bot / crawler early exit ───────────────────
+    // Most of the 177k+ invocations are bots that never see the real site.
+    // Return an empty 200 immediately — zero Gist fetches, zero CPU waste.
+    const ua = (request.headers.get('User-Agent') || '').toLowerCase();
+    if (ua && BOT_UA_PATTERNS.some(p => ua.includes(p))) {
+      return new Response('', {
+        status: 200,
+        headers: { 'X-Robots-Tag': 'noindex, nofollow' },
+      });
+    }
+
     // ── 1. Bypass for health monitor ─────────────────
     // Uptracker's Netlify function sends this header
     // so it gets the real origin response, not our redirect
@@ -68,18 +98,25 @@ export default {
     const reqUrl   = new URL(request.url);
     const hostname = reqUrl.hostname.replace(/^www\./, ''); // strip www
 
-    // ── 4. Check cached Gist data ─────────────────────
-    const cacheKey = `uptracker-v3-${GIST_ID}`;
-    const cache    = caches.default;
-    let   gistData = null;
+    // ── 4. Load Gist data (5-minute cache + 1-hour stale fallback) ────
+    // Two cache keys:
+    //   cacheUrl      — 5-minute TTL, refreshed on every successful Gist fetch
+    //   staleCacheUrl — 1-hour TTL, used when GitHub is rate-limited (403) or down
+    const cacheKey      = `uptracker-v3-${GIST_ID}`;
+    const cacheUrl      = `https://cache.uptracker/${cacheKey}`;
+    const staleCacheUrl = `https://cache.uptracker/${cacheKey}-stale`;
+    const cache         = caches.default;
+    let   gistData      = null;
 
-    const cached = await cache.match(`https://cache.uptracker/${cacheKey}`);
+    // Try the fresh 5-minute cache first
+    const cached = await cache.match(cacheUrl);
     if (cached) {
       try { gistData = await cached.json(); } catch {}
     }
 
     if (!gistData) {
-      // Fetch fresh from GitHub Gist
+      let fetchFailed = false;
+
       try {
         const res = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
           headers: {
@@ -89,26 +126,58 @@ export default {
           },
         });
 
-        if (!res.ok) throw new Error(`Gist ${res.status}`);
+        if (res.status === 403) {
+          // GitHub rate-limited — do NOT propagate the error.
+          // Fall through to stale cache so users still get correct redirects.
+          console.error('[Uptracker] GitHub rate limited (403) — falling back to stale cache');
+          fetchFailed = true;
+        } else if (!res.ok) {
+          throw new Error(`Gist ${res.status}`);
+        } else {
+          const json = await res.json();
+          const raw  = json.files?.[GIST_FILE]?.content;
+          if (!raw) throw new Error('Empty Gist');
 
-        const json = await res.json();
-        const raw  = json.files?.[GIST_FILE]?.content;
-        if (!raw) throw new Error('Empty Gist');
+          gistData = JSON.parse(raw);
 
-        gistData = JSON.parse(raw);
-
-        // Cache full Gist data for CACHE_TTL seconds
-        const cacheResp = new Response(JSON.stringify(gistData), {
-          headers: {
-            'Content-Type':  'application/json',
-            'Cache-Control': `public, max-age=${CACHE_TTL}`,
-          },
-        });
-        ctx.waitUntil(cache.put(`https://cache.uptracker/${cacheKey}`, cacheResp));
-
+          // Store fresh cache (5-minute TTL)
+          const freshResp = new Response(JSON.stringify(gistData), {
+            headers: {
+              'Content-Type':  'application/json',
+              'Cache-Control': `public, max-age=${CACHE_TTL}`,
+            },
+          });
+          // Also update the long-lived stale fallback (1-hour TTL)
+          const staleResp = new Response(JSON.stringify(gistData), {
+            headers: {
+              'Content-Type':  'application/json',
+              'Cache-Control': `public, max-age=${STALE_TTL}`,
+            },
+          });
+          ctx.waitUntil(Promise.all([
+            cache.put(cacheUrl, freshResp),
+            cache.put(staleCacheUrl, staleResp),
+          ]));
+        }
       } catch (e) {
-        // Can't load Gist → fail open (pass through to origin)
         console.error('[Uptracker] Gist load failed:', e.message);
+        fetchFailed = true;
+      }
+
+      // On any fetch failure (403, network error, etc.) try the stale cache
+      if (fetchFailed && !gistData) {
+        const stale = await cache.match(staleCacheUrl);
+        if (stale) {
+          try {
+            gistData = await stale.json();
+            console.warn('[Uptracker] Using stale Gist data as fallback');
+          } catch {}
+        }
+      }
+
+      // No data at all → fail open (pass through to origin)
+      if (!gistData) {
+        console.error('[Uptracker] No Gist data available, passing through to origin');
         return fetch(request);
       }
     }

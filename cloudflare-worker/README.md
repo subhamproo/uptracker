@@ -84,9 +84,21 @@ the site was "up" to the monitor.
 
 ## Cache
 
-The Worker caches the full Gist data for 30 seconds across all domains.
-So if you have 10 domains, the Worker only fetches the Gist once per 30s,
-not 10 times. Efficient and within GitHub API rate limits.
+The Worker caches the full Gist data for **5 minutes** (300 s) across all domains.
+A secondary **1-hour stale cache** is kept as a fallback: if GitHub is rate-limited
+(403) or temporarily unreachable, the Worker serves the last known status instead
+of failing or returning errors to visitors.
+
+So if you have 10 domains, the Worker fetches the Gist at most once per 5 minutes,
+not once per request. This keeps GitHub API usage well within the 5 000 req/hour
+authenticated rate limit even across Cloudflare's global network of PoPs.
+
+## Bot filtering
+
+The Worker detects and short-circuits known bots and crawlers (Googlebot, Bingbot,
+social preview crawlers, SEO audit tools, headless browsers) before any Gist fetch.
+They receive an empty `200` immediately. This prevents automated traffic from
+consuming Worker invocations or triggering GitHub API calls.
 
 ---
 
