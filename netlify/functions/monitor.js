@@ -61,6 +61,7 @@ const handler = async () => {
 
   const results = await Promise.allSettled(sites.map(checkSite));
   const log     = [];
+  let   dirty   = false; // only write Gist if something actually changed
 
   for (let i = 0; i < results.length; i++) {
     const site = sites[i];
@@ -86,6 +87,8 @@ const handler = async () => {
     // Use raw check status — consecutive check handled at CF Worker level
     const effectiveStatus = status;
     const statusChanged = prevStatus !== effectiveStatus;
+
+    if (statusChanged) dirty = true;
 
     // ── Log incident ──────────────────────────────────
     if (statusChanged) {
@@ -124,6 +127,7 @@ const handler = async () => {
         if (cfResult.success) {
           console.log(`[CF-FAILOVER] ${site.name}: DNS → maintenance page`);
           sites[i] = { ...sites[i], cfFailoverActive: true };
+          dirty = true;
         } else {
           console.warn(`[CF-FAILOVER] ${site.name}: FAILED — ${cfResult.error}`);
         }
@@ -147,6 +151,7 @@ const handler = async () => {
           if (cfResult.success) {
             console.log(`[CF-RESTORE] ${site.name}: DNS → ${originalContent} (${originalType})`);
             sites[i] = { ...sites[i], cfFailoverActive: false };
+            dirty = true;
           } else {
             console.warn(`[CF-RESTORE] ${site.name}: FAILED — ${cfResult.error}`);
           }
@@ -203,7 +208,17 @@ const handler = async () => {
   data.lastRun = new Date().toISOString();
   data.version = 4;
 
-  await gistSave(data);
+  // Only write to GitHub Gist when something actually changed (status change,
+  // incident, CF DNS update) OR once per hour to keep checks history fresh.
+  // This cuts Gist writes from 60/hour down to ~1-3/hour in normal operation.
+  const lastSaved   = data.savedAt ? new Date(data.savedAt).getTime() : 0;
+  const hourElapsed = Date.now() - lastSaved > 60 * 60 * 1000;
+
+  if (dirty || hourElapsed) {
+    await gistSave(data);
+  } else {
+    console.log('[Uptracker] No status changes — skipping Gist write');
+  }
 
   const summary = log.join(' | ');
   console.log(`[Uptracker] ${summary}`);
